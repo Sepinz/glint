@@ -9,6 +9,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use bytemuck::{cast_slice, cast_slice_mut, Pod, Zeroable};
 
@@ -24,6 +25,9 @@ const VOL_META: usize = 64;
 /// name_off + name_len + parent + size + mtime + flags
 const PER_ENTRY: u64 = 4 + 2 + 4 + 8 + 4 + 1;
 
+/// A temp file this old belongs to a process that died while saving.
+const STALE_TMP: Duration = Duration::from_secs(60 * 60);
+
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("index snapshot: {msg}"))
 }
@@ -35,10 +39,39 @@ pub fn save(ix: &Index, path: &Path) -> io::Result<()> {
     }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let done = write_snapshot(ix, &tmp).and_then(|()| fs::rename(&tmp, path));
-    if done.is_err() {
-        let _ = fs::remove_file(&tmp); // e.g. disk full: leave no partial file
+    match done {
+        Ok(()) => sweep_stale_tmp(path),
+        Err(_) => {
+            let _ = fs::remove_file(&tmp); // e.g. disk full: leave no partial file
+        }
     }
     done
+}
+
+/// Remove temp files (`index.<pid>.tmp`) that a killed process left beside
+/// the snapshot: each is as large as the index and nothing else frees it.
+fn sweep_stale_tmp(path: &Path) {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else {
+        return;
+    };
+    // A bare file name has an empty parent: that is the current folder.
+    let here = dir.as_os_str().is_empty();
+    let Ok(entries) = fs::read_dir(if here { Path::new(".") } else { dir }) else {
+        return;
+    };
+    let prefix = format!("{}.", stem.to_string_lossy());
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix)?.strip_suffix(".tmp"));
+        let ours = pid.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        let age = e.metadata().and_then(|m| m.modified()).ok();
+        let stale = age.is_some_and(|t| t.elapsed().is_ok_and(|a| a > STALE_TMP));
+        if ours && stale {
+            let _ = fs::remove_file(e.path());
+        }
+    }
 }
 
 fn write_snapshot(ix: &Index, tmp: &Path) -> io::Result<()> {
@@ -117,7 +150,8 @@ pub fn load(path: &Path) -> io::Result<Index> {
     );
     let identity = sorted_len == IDENTITY;
     let sorted_len = if identity { 0 } else { sorted_len };
-    if n >= NONE as u64 || vols > 26 {
+    // Name offsets are 32-bit: a larger arena cannot be a real snapshot.
+    if n >= NONE as u64 || vols > 26 || names_len > u32::MAX as u64 {
         return Err(invalid("implausible header"));
     }
     let mut metas = Vec::with_capacity(vols as usize);

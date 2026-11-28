@@ -436,12 +436,18 @@ impl Pat {
                 needle,
                 ascii: false,
             } => {
-                lower_into(hay, &mut tmp.lower);
-                memmem::find(tmp.lower.as_bytes(), needle).is_some()
+                // An ASCII name stays ASCII when lowered: it cannot hold
+                // this needle, so most names skip the lowering.
+                !hay.is_ascii() && {
+                    lower_into(hay, &mut tmp.lower);
+                    memmem::find(tmp.lower.as_bytes(), needle).is_some()
+                }
             }
             Pat::Wild {
                 bytes, ascii: true, ..
             } if hay.is_ascii() => glob_ascii(bytes, hay),
+            // A non-ASCII pattern character has no match in an ASCII name.
+            Pat::Wild { ascii: false, .. } if hay.is_ascii() => false,
             Pat::Wild { chars, .. } => {
                 tmp.chars.clear();
                 tmp.chars.extend(

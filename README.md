@@ -148,6 +148,7 @@ Searches ignore case. `size:` on a folder compares its total size.
 
 - Alternate data streams come from the `$MFT`, so they need an admin run. The internal `WofCompressedData` stream is always skipped.
 - Without admin rights, Glint walks folders and refreshes in the background when the index is over 30 minutes old. Folder totals are only as fresh as that refresh. A walk of folders Windows has not cached yet can take minutes.
+- A folder's date is read when the folder itself is created, renamed or changed. Windows does not report a folder for files added inside it, so that date can lag until the next rebuild.
 - FAT, exFAT and ReFS drives are indexed by folder walk and do not update live.
 - Drives without an active USN journal are indexed but do not update live. Glint never creates or changes a journal.
 - An `$MFT` that is itself split across an attribute list is extremely rare. That drive falls back to the folder walk.

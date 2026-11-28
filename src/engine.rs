@@ -9,13 +9,11 @@ use std::time::{Duration, Instant};
 
 use crate::fmt::group;
 use crate::index::Index;
+use crate::usn::{Links, Listed};
 use crate::volume::{self, Drive};
 use crate::{mft, ntfs, store, usn, walk};
 
 mod drives;
-
-/// A file's hard links: (parent folder reference number, name).
-type Links = Vec<(u64, String)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -58,13 +56,13 @@ pub struct Engine {
     hibernated: AtomicBool,
     /// Set by `wake`; a hibernation finishing afterwards wakes right back up.
     want_awake: AtomicBool,
+    /// One snapshot write at a time: two would share a temp file.
+    saving: Mutex<()>,
 }
 
 const USN_BUF: usize = 1 << 16;
 /// Catching up reads bigger pages: each page is one pass over the sort order.
 const CATCH_UP_BUF: usize = 1 << 20;
-/// A file's alternate data streams as (name, size).
-type Listed = Vec<(String, u64)>;
 
 /// Volumes without a journal (and every volume, unelevated) older than this
 /// are refreshed by a background rescan.
@@ -81,6 +79,7 @@ fn startup_save_due(mode: Mode, replayed: u64) -> bool {
 
 impl Engine {
     pub fn new(db_path: PathBuf, notify: impl Fn(Event) + Send + Sync + 'static) -> Arc<Engine> {
+        volume::fail_drive_errors_quietly();
         Arc::new(Engine {
             index: RwLock::new(Index::default()),
             status: Mutex::new(String::new()),
@@ -95,6 +94,7 @@ impl Engine {
             tried_live: Mutex::new(0),
             hibernated: AtomicBool::new(false),
             want_awake: AtomicBool::new(true),
+            saving: Mutex::new(()),
         })
     }
 
@@ -184,10 +184,24 @@ impl Engine {
 
     /// Start up on a background thread (GUI).
     pub fn start(self: &Arc<Self>) {
+        // Busy from now on, not only once the thread runs.
+        self.building.store(true, Ordering::Release);
         let me = self.clone();
-        let _ = thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("glint-startup".into())
             .spawn(move || me.startup(Mode::Interactive, false));
+        if spawned.is_err() {
+            self.building.store(false, Ordering::Release);
+            self.set_status("Could not start the indexing thread");
+        }
+    }
+
+    /// For a holder of `building` that found the engine hibernated and let
+    /// go: a `wake` that ran into that hold gave up, so do it over.
+    fn rewake(self: &Arc<Self>) {
+        if self.want_awake.load(Ordering::Acquire) {
+            self.wake();
+        }
     }
 
     /// Load or build the index. Returns once the index is usable.
@@ -270,6 +284,7 @@ impl Engine {
         if self.is_hibernated() {
             // Hibernated between the two checks: waking rebuilds what it must.
             self.building.store(false, Ordering::Release);
+            self.rewake();
             return;
         }
         let me = self.clone();
@@ -441,10 +456,7 @@ impl Engine {
             let Some(vi) = g.volumes.iter().position(|v| v.letter == letter && v.live) else {
                 return; // a rebuild replaced this volume: it is current anyway
             };
-            let stat = found
-                .iter()
-                .flat_map(|(frn, attrs, links)| usn::relink(&mut g, vi, *frn, *attrs, links))
-                .collect();
+            let stat = usn::relink_all(&mut g, vi, &found);
             g.mark_dirty();
             (stat, g.epoch)
         };
@@ -467,13 +479,7 @@ impl Engine {
         let Some(vi) = g.volumes.iter().position(|v| v.letter == letter && v.live) else {
             return;
         };
-        let mut changed = false;
-        for (frn, s) in found {
-            // Unlisted: keep the streams known, under the file's current name.
-            let s = s.unwrap_or_else(|| usn::cached_streams(&g, vi, frn));
-            changed |= usn::restream(&mut g, vi, frn, &s);
-        }
-        if changed {
+        if usn::restream_all(&mut g, vi, &found) {
             g.mark_dirty();
         }
     }
@@ -587,6 +593,8 @@ impl Engine {
     /// Like [`Engine::save`], but without `compact` the full re-sort runs only
     /// when deleted entries waste real memory (a snapshot need not be sorted).
     fn save_with(&self, compact: bool) -> std::io::Result<()> {
+        // An exit can ask for a save while the hibernation thread is in one.
+        let _one_at_a_time = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         // Compact under the write lock (in-memory) ...
         let (compacted, edits) = {
             let mut g = self.write();
@@ -629,14 +637,7 @@ impl Engine {
 
 /// Index all drives in parallel (one thread per volume) and merge.
 pub fn build_all(drives: &[Drive], admin: bool, background: bool) -> Index {
-    let parts: Vec<Index> = thread::scope(|s| {
-        let handles: Vec<_> = drives
-            .iter()
-            .map(|d| s.spawn(move || build_drive(*d, admin, background)))
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
-    let mut ix = Index::merge(parts);
+    let mut ix = Index::merge(drives::build_parts(drives, admin, background));
     ix.finalize();
     ix.mark_dirty();
     ix

@@ -16,6 +16,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     WIN32_FILE_ATTRIBUTE_DATA,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS,
+};
 use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, ProcessMemoryPriority, SetProcessInformation,
@@ -56,6 +59,14 @@ pub struct Drive {
     /// Volume serial number (for NTFS, the low half of its 64-bit serial):
     /// tells a different volume behind the same letter apart.
     pub serial: u32,
+}
+
+/// Probing a drive without media (an empty card reader, a stick pulled
+/// mid-scan) must fail with an error code, not stop on a "There is no disk
+/// in the drive" dialog. Process-wide; call once at start.
+pub fn fail_drive_errors_quietly() {
+    // SAFETY: no pointers; adds one flag to the process error mode.
+    unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
 }
 
 /// Bit `n` set: drive letter `'A' + n` exists.

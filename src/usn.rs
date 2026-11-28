@@ -36,6 +36,11 @@ const ERROR_JOURNAL_DELETE_IN_PROGRESS: i32 = 1178;
 const ERROR_JOURNAL_NOT_ACTIVE: i32 = 1179;
 const ERROR_JOURNAL_ENTRY_DELETED: i32 = 1181;
 
+/// A file's hard links: (parent folder reference number, name).
+pub type Links = Vec<(u64, String)>;
+/// A file's alternate data streams as (name, size).
+pub type Listed = Vec<(String, u64)>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Journal {
     pub id: u64,
@@ -233,11 +238,11 @@ pub struct Applied {
     pub stat: Vec<u32>,
     /// Files whose hard links changed, with their latest attributes: a journal
     /// record names one link but not whether it was added or removed, so these
-    /// are reconciled with the file system's own list (see [`relink`]).
+    /// are reconciled with the file system's own list (see [`relink_all`]).
     pub relink: Vec<(u64, u32)>,
     /// Files whose alternate data streams may have changed (or whose name
     /// they carry did): reconciled with the streams Windows lists for them
-    /// (see [`restream`]), after `relink`.
+    /// (see [`restream_all`]), after the links.
     pub restream: Vec<u64>,
 }
 
@@ -289,10 +294,10 @@ fn apply_one(ix: &mut Index, v: usize, c: &Change, b: &mut Batch, stat: &mut Vec
     }
     let known = slot_get(ix, v, rec) != NONE;
     if c.reason & (R_CREATE | R_RENAME_NEW) != 0 || !known {
+        // Folders too: a new one has no date until it is read (its size is
+        // a computed total, which `set_stat` leaves alone).
         if let Some(i) = upsert(ix, v, c, b) {
-            if c.attrs & ATTR_DIRECTORY == 0 {
-                stat.push(i);
-            }
+            stat.push(i);
         }
     } else if c.reason & (R_DATA | R_BASIC_INFO | R_NAMED_DATA | R_STREAM_CHANGE) != 0 {
         // Writing a stream changes its file's time too.
@@ -306,7 +311,7 @@ fn apply_one(ix: &mut Index, v: usize, c: &Change, b: &mut Batch, stat: &mut Vec
 
 /// The `(name, size)` of file `frn`'s streams as indexed: what [`restream`]
 /// falls back on when Windows cannot list them (renames still apply).
-pub fn cached_streams(ix: &Index, v: usize, frn: u64) -> Vec<(String, u64)> {
+fn cached_streams(ix: &Index, v: usize, frn: u64) -> Vec<(String, u64)> {
     let Ok(rec) = u32::try_from(frn & FRN_MASK) else {
         return Vec::new();
     };
@@ -319,12 +324,32 @@ pub fn cached_streams(ix: &Index, v: usize, frn: u64) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// Reconcile the stream entries of many files, each with the streams
+/// Windows listed for it (`None`: it could not, so the streams known are
+/// kept, under the file's current name). One pass over the sort order for
+/// all of them. Returns whether anything changed.
+pub fn restream_all(ix: &mut Index, v: usize, files: &[(u64, Option<Listed>)]) -> bool {
+    let mut b = Batch::default();
+    let mut changed = false;
+    for (frn, listed) in files {
+        changed |= match listed {
+            Some(s) => restream(ix, v, *frn, s, &mut b),
+            None => {
+                let known = cached_streams(ix, v, *frn);
+                restream(ix, v, *frn, &known, &mut b)
+            }
+        };
+    }
+    ix.commit(b);
+    changed
+}
+
 /// Make file `frn`'s stream entries match `streams`, the `(name, size)` of
 /// each alternate data stream as Windows lists it (none if the file is
 /// gone). Each is named `file:stream` beside the file's primary name, with
 /// the file's time and attributes. Unchanged entries are kept as they are.
 /// Returns whether anything changed.
-pub fn restream(ix: &mut Index, v: usize, frn: u64, streams: &[(String, u64)]) -> bool {
+fn restream(ix: &mut Index, v: usize, frn: u64, streams: &[(String, u64)], b: &mut Batch) -> bool {
     let Some(r) = u32::try_from(frn & FRN_MASK)
         .ok()
         .filter(|&r| (r as usize) < MAX_RECORDS)
@@ -352,20 +377,22 @@ pub fn restream(ix: &mut Index, v: usize, frn: u64, streams: &[(String, u64)]) -
         false => Vec::new(),
     };
     let have: Vec<u32> = ix.volumes[v].streams_of(r).iter().map(|s| s[1]).collect();
-    let mut b = Batch::default();
     let mut keep: Vec<(u32, u64)> = Vec::with_capacity(want.len());
+    let mut changed = false;
     for e in have {
         let same = |w: &(String, u64)| ix.parent(e) == p && ix.name(e) == w.0;
         match want.iter().position(same) {
             Some(k) => keep.push((e, want.swap_remove(k).1)),
-            None => ix.delete(e, &mut b),
+            None => {
+                ix.delete(e, b);
+                changed = true;
+            }
         }
     }
     for (name, size) in want {
-        keep.push((ix.push_batched(&name, p, bits, &mut b), size));
+        keep.push((ix.push_batched(&name, p, bits, b), size));
+        changed = true;
     }
-    let mut changed = !b.is_empty();
-    ix.commit(b);
     for &(e, size) in &keep {
         if ix.size(e) != size || ix.mtime(e) != mtime || ix.flags(e) & ATTR_MASK != bits {
             set_attrs(ix, e, bits);
@@ -389,11 +416,31 @@ fn set_stream_rows(ix: &mut Index, v: usize, r: u32, entries: &[(u32, u64)]) {
     table.splice(at..at, rows);
 }
 
+/// Reconcile the hard links of many files, given as `(frn, attrs, links)`,
+/// with one pass over the sort order for all of them (a Windows update
+/// relinks thousands). Returns the entries whose size/mtime to refresh.
+pub fn relink_all(ix: &mut Index, v: usize, files: &[(u64, u32, Links)]) -> Vec<u32> {
+    let mut b = Batch::default();
+    let mut stat = Vec::new();
+    for (frn, attrs, links) in files {
+        stat.extend(relink(ix, v, *frn, *attrs, links, &mut b));
+    }
+    ix.commit(b);
+    stat
+}
+
 /// Make file `frn`'s entries match its hard links as the file system reports
 /// them: `(parent folder reference, name)` pairs, none if the file is gone.
 /// Links in folders that are not indexed are left out; `attrs` are the file's
 /// current Win32 attributes. Returns the entries whose size/mtime to refresh.
-pub fn relink(ix: &mut Index, v: usize, frn: u64, attrs: u32, links: &[(u64, String)]) -> Vec<u32> {
+fn relink(
+    ix: &mut Index,
+    v: usize,
+    frn: u64,
+    attrs: u32,
+    links: &[(u64, String)],
+    b: &mut Batch,
+) -> Vec<u32> {
     let rec = (frn & FRN_MASK) as usize;
     if rec >= MAX_RECORDS {
         return Vec::new();
@@ -410,7 +457,6 @@ pub fn relink(ix: &mut Index, v: usize, frn: u64, attrs: u32, links: &[(u64, Str
         .filter(|&e| e != NONE)
         .chain(ix.volumes[v].links_of(rec as u32).iter().map(|l| l[1]))
         .collect();
-    let mut b = Batch::default();
     let mut keep = Vec::with_capacity(want.len());
     for e in have {
         let same = |&(p, n): &(u32, &str)| ix.parent[e as usize] == p && ix.name(e) == n;
@@ -419,7 +465,7 @@ pub fn relink(ix: &mut Index, v: usize, frn: u64, attrs: u32, links: &[(u64, Str
                 want.swap_remove(k);
                 keep.push(e);
             }
-            None => ix.delete(e, &mut b),
+            None => ix.delete(e, b),
         }
     }
     let dir = if attrs & ATTR_DIRECTORY != 0 {
@@ -429,7 +475,7 @@ pub fn relink(ix: &mut Index, v: usize, frn: u64, attrs: u32, links: &[(u64, Str
     };
     let bits = dir | attr_flags(attrs);
     for (p, n) in want {
-        keep.push(ix.push_batched(n, p, bits, &mut b));
+        keep.push(ix.push_batched(n, p, bits, b));
     }
     for &e in &keep {
         set_attrs(ix, e, bits);
@@ -440,9 +486,8 @@ pub fn relink(ix: &mut Index, v: usize, frn: u64, attrs: u32, links: &[(u64, Str
     }
     set_record(ix, v, rec, &keep);
     if keep.is_empty() {
-        drop_streams(ix, v, rec as u32, &mut b);
+        drop_streams(ix, v, rec as u32, b);
     }
-    ix.commit(b);
     keep
 }
 

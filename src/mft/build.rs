@@ -255,7 +255,7 @@ impl Builder {
             if r.bits & HAS_NAME != 0 {
                 let bytes =
                     &p.names[r.name_off as usize..r.name_off as usize + r.name_len as usize];
-                // SAFETY: produced by `char::encode_utf8` in `Parsed::set_name`.
+                // SAFETY: produced by `char::encode_utf8` in `Parsed::push_name`.
                 self.apply_name(e, r, unsafe { std::str::from_utf8_unchecked(bytes) });
             }
             if r.bits & HAS_SIZE != 0 {

@@ -2,10 +2,9 @@
 //!
 //! Each reader holds its own volume handle, since a synchronous handle
 //! serializes its I/O. Glint uses one reader, because more did not make
-//! scans faster. Fix-ups,
-//! attribute walking and UTF-16 → UTF-8 conversion run off the reader thread
-//! (~55 ns per record, i.e. far faster than any disk delivers records), so the
-//! scan runs at disk speed. Chunks are applied strictly in table order, so
+//! scans faster. Fix-ups, attribute walking and UTF-16 → UTF-8 conversion run
+//! off the reader thread (~55 ns per record, i.e. far faster than any disk
+//! delivers records), so the scan runs at disk speed. Chunks are applied strictly in table order, so
 //! the result is identical to a single-threaded scan. At most
 //! `parsers + readers + 2` chunk buffers exist at any time, so memory stays bounded.
 

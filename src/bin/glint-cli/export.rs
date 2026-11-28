@@ -9,7 +9,7 @@ use std::io::{self, Write};
 
 use rayon::prelude::*;
 
-use glint::fmt::{group, DateCache};
+use glint::fmt::{size_kb, DateCache};
 use glint::index::{Index, F_HIDDEN, F_READONLY, F_REPARSE, F_SYSTEM};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +98,7 @@ impl Row<'_> {
         let path = &self.path;
         match self.format {
             Format::Plain if self.long => {
-                let size = format!("{} KB", group(ix.size(i).div_ceil(1024)));
+                let size = size_kb(ix.size(i));
                 let mut d = String::new();
                 self.dates.write(ix.mtime(i), &mut d);
                 let _ = write!(out, "{size:>14}  {d:16}  ");

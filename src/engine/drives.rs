@@ -80,7 +80,7 @@ pub(super) fn plan_sync(
 }
 
 /// Index `drives` in parallel (one thread each), unmerged and unsorted.
-fn build_parts(drives: &[Drive], admin: bool, background: bool) -> Vec<Index> {
+pub(super) fn build_parts(drives: &[Drive], admin: bool, background: bool) -> Vec<Index> {
     thread::scope(|s| {
         let handles: Vec<_> = drives
             .iter()
@@ -216,7 +216,10 @@ impl Engine {
             }
             let busy = Busy(&self.building);
             if self.is_hibernated() {
-                continue; // hibernated just before we took `building`
+                // Hibernated just before we took `building`.
+                drop(busy);
+                self.rewake();
+                continue;
             }
             mask = now;
             checked = Instant::now();

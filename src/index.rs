@@ -646,11 +646,11 @@ impl Index {
             return;
         }
         if !b.touched.is_empty() {
-            let mut mask = vec![false; self.len()];
-            for &t in &b.touched {
-                mask[t as usize] = true;
-            }
-            self.sorted.retain(|&x| !mask[x as usize]);
+            // Listed entries that carry the batch flag are exactly the
+            // touched ones (new entries are not listed yet).
+            let (flags, listed) = (&self.flags, self.sorted.len());
+            self.sorted.retain(|&x| flags[x as usize] & F_BATCH == 0);
+            debug_assert_eq!(listed - self.sorted.len(), b.touched.len());
         }
         let mut add = Vec::with_capacity(b.added.len());
         for &i in &b.added {
